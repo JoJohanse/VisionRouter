@@ -1,23 +1,35 @@
-﻿# MiMo Vision Proxy - 鍚姩绠＄悊鑴氭湰
-# 浣跨敤鏂瑰紡:
-#   .\start.ps1         鍚姩浠ｇ悊
-#   .\start.ps1 stop    鍋滄浠ｇ悊
-#   .\start.ps1 status  鏌ョ湅鐘舵€?
+# VisionRouter Proxy - manual start/stop/status script.
+# Usage:
+#   .\start.ps1          start the proxy
+#   .\start.ps1 stop     stop the proxy
+#   .\start.ps1 status   show status
 param([string]$Action = "start")
 
 $ProxyScript = Join-Path $PSScriptRoot "server.js"
+$ConfigPath  = Join-Path $PSScriptRoot "config.json"
+
+# Read port from config.json, fall back to 3456
 $Port = 3456
+if (Test-Path $ConfigPath) {
+    try {
+        $cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+        if ($cfg.port) { $Port = $cfg.port }
+    } catch {}
+}
+
+function Test-ProxyRunning {
+    try {
+        $null = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2 -ErrorAction Stop
+        return $true
+    } catch { return $false }
+}
 
 function Start-Proxy {
-    $existing = Get-Process -Name "node" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*server.js*" -or ($_.MainWindowTitle -eq "" -and (Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue)) }
-
-    if ($existing) {
-        Write-Host "鉁?Proxy already running (PID: $($existing.Id))"
+    if (Test-ProxyRunning) {
+        Write-Host "[OK] Proxy already running on port $Port" -ForegroundColor Green
         return
     }
 
-    # 鍦ㄩ殣钘忕獥鍙ｄ腑鍚姩
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = "node"
     $startInfo.Arguments = "`"$ProxyScript`""
@@ -27,27 +39,23 @@ function Start-Proxy {
     $startInfo.RedirectStandardError = $true
 
     $proc = [System.Diagnostics.Process]::Start($startInfo)
-
-    # 绛夊緟鏈嶅姟鍚姩
     Start-Sleep -Seconds 2
+
     try {
         $response = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -ErrorAction Stop
-        Write-Host "鉁?MiMo Vision Proxy started (PID: $($proc.Id))" -ForegroundColor Green
+        Write-Host "[OK] VisionRouter proxy started (PID $($proc.Id))" -ForegroundColor Green
         Write-Host "  Listening on http://127.0.0.1:$Port"
-        Write-Host "  Upstream: https://token-plan-cn.xiaomimimo.com/v1"
+        Write-Host "  Profiles: $($response.profiles.name -join ', ')"
+        Write-Host "  Default:  $($response.defaultProfile)"
     } catch {
-        Write-Host "鉁?Proxy started but not responding yet. Check logs." -ForegroundColor Yellow
-        Write-Host "  PID: $($proc.Id)"
+        Write-Host "[!]  Proxy started but not responding yet (PID $($proc.Id)). Check logs." -ForegroundColor Yellow
     }
 }
 
 function Stop-Proxy {
-    # 鏌ユ壘鍗犵敤绔彛鐨?node 杩涚▼
     $processes = Get-Process -Name "node" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like "*server.js*" }
-
     if (-not $processes) {
-        # 涔熷彲浠ラ€氳繃绔彛鏌ユ壘
         try {
             $conn = Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue
             if ($conn) {
@@ -55,13 +63,12 @@ function Stop-Proxy {
             }
         } catch {}
     }
-
     if ($processes) {
         $processes | ForEach-Object {
             Write-Host "  Stopping PID $($_.Id)..."
             Stop-Process -Id $_.Id -Force
         }
-        Write-Host "鉁?Proxy stopped" -ForegroundColor Green
+        Write-Host "[OK] Proxy stopped" -ForegroundColor Green
     } else {
         Write-Host "Proxy not running" -ForegroundColor Yellow
     }
@@ -70,19 +77,23 @@ function Stop-Proxy {
 function Get-Status {
     try {
         $response = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -ErrorAction Stop
-        Write-Host "鉁?Proxy is running" -ForegroundColor Green
-        Write-Host "  Status: $($response.status)"
-        Write-Host "  URL: http://127.0.0.1:$Port"
-
-        # 鏄剧ず杩涚▼淇℃伅
-        $conn = Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue
-        if ($conn) {
-            $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
-            Write-Host "  PID: $($proc.Id)"
-            Write-Host "  Started: $($proc.StartTime)"
+        Write-Host "[OK] Proxy is running" -ForegroundColor Green
+        Write-Host "  URL:      http://127.0.0.1:$Port"
+        Write-Host "  Default:  $($response.defaultProfile)"
+        Write-Host "  Profiles:"
+        foreach ($p in $response.profiles) {
+            $vis = if ($p.hasVision) { "$($p.visionModel)" } else { "none" }
+            Write-Host ("    {0}  text={1} ({2})  vision={3}" -f $p.name, $p.textModel, $p.textFormat, $vis) -ForegroundColor Gray
         }
+        try {
+            $conn = Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue
+            if ($conn) {
+                $proc = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
+                if ($proc) { Write-Host "  PID: $($proc.Id)  Started: $($proc.StartTime)" }
+            }
+        } catch {}
     } catch {
-        Write-Host "鉁?Proxy is not running" -ForegroundColor Red
+        Write-Host "[X]  Proxy is not running" -ForegroundColor Red
     }
 }
 
@@ -92,4 +103,3 @@ switch ($Action) {
     "status" { Get-Status }
     default  { Write-Host "Usage: .\start.ps1 [start|stop|status]" }
 }
-

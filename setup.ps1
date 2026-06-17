@@ -1,73 +1,43 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    MiMo Vision Proxy 一键安装脚本
+    VisionRouter interactive setup.
 
 .DESCRIPTION
-    将代理服务器和 MCP 生命周期管理器安装到 OpenCode 配置目录，
-    并自动修补 opencode.json 和 oh-my-openagent.json。
+    Guides you through building config.json: one or more "profiles", each
+    describing a text model (the main model your AI client talks to) and an
+    optional vision model (used internally to describe images). Text and vision
+    may come from DIFFERENT vendors. Then installs the proxy + MCP launcher to
+    ~/.config/vision-router/.
 
-.PARAMETER ApiKey
-    Xiaomi MiMo Token Plan API Key。不传则使用默认值或提示输入。
+    No client-specific config files are patched. After setup, point your AI
+    client at http://127.0.0.1:<port> with model name = profile name.
 
-.PARAMETER OpenCodeDir
-    OpenCode 配置目录路径。默认自动检测 (~/.config/opencode)。
+.PARAMETER InstallDir
+    Where to install the proxy files. Default: ~/.config/vision-router
 
 .PARAMETER Port
-    代理监听端口。默认 3456。
+    Port written into config.json (also used for the startup test). Default: 3456.
 
 .EXAMPLE
     .\setup.ps1
-    .\setup.ps1 -ApiKey "tp-xxxx" -Port 3457
 #>
 
 param(
-    [string]$ApiKey,
-    [string]$BaseUrl,
-    [string]$OpenCodeDir,
+    [string]$InstallDir,
     [int]$Port = 3456
 )
 
 $ErrorActionPreference = 'Stop'
 
-# ─── 颜色输出 ──────────────────────────────────────────────────
-
-function Write-Ok   { param($msg) Write-Host "  ✓ $msg" -ForegroundColor Green }
-function Write-Err  { param($msg) Write-Host "  ✗ $msg" -ForegroundColor Red }
-function Write-Warn { param($msg) Write-Host "  ! $msg" -ForegroundColor Yellow }
+function Write-Ok   { param($msg) Write-Host "  [OK] $msg" -ForegroundColor Green }
+function Write-Err  { param($msg) Write-Host "  [X]  $msg" -ForegroundColor Red }
+function Write-Warn { param($msg) Write-Host "  [!]  $msg" -ForegroundColor Yellow }
 function Write-Step { param($msg) Write-Host "`n$msg" -ForegroundColor Cyan }
-
-# ─── 0. 检测 OpenCode 配置目录 ─────────────────────────────────
-
-Write-Step "[1/7] Detecting OpenCode config directory..."
-
-if (-not $OpenCodeDir) {
-    $candidates = @(
-        "$env:USERPROFILE\.config\opencode",
-        "$env:APPDATA\opencode",
-        "$env:LOCALAPPDATA\opencode"
-    )
-    foreach ($c in $candidates) {
-        if (Test-Path "$c\opencode.json") {
-            $OpenCodeDir = $c
-            break
-        }
-    }
-}
-
-if (-not $OpenCodeDir -or -not (Test-Path "$OpenCodeDir\opencode.json")) {
-    Write-Err "OpenCode config not found. Searched:"
-    foreach ($c in $candidates) { Write-Host "    $c" }
-    Write-Host "  Use -OpenCodeDir to specify the path manually."
-    exit 1
-}
-
-Write-Ok "Found: $OpenCodeDir"
 
 # ─── 1. 检查 Node.js ──────────────────────────────────────────
 
-Write-Step "[2/7] Checking Node.js..."
-
+Write-Step "[1/5] Checking Node.js..."
 try {
     $nodeVer = & node --version 2>&1
     Write-Ok "Node.js $nodeVer"
@@ -77,223 +47,158 @@ try {
     exit 1
 }
 
-# ─── 2. 配置 API 凭证 ────────────────────────────────────────
+# ─── 2. 确定安装目录 ──────────────────────────────────────────
 
-Write-Step "[3/7] Configuring API credentials..."
+if (-not $InstallDir) {
+    $InstallDir = "$env:USERPROFILE\.config\vision-router"
+}
 
-# 获取 API Key
-if (-not $ApiKey) {
-    Write-Host "  Enter your Xiaomi MiMo API Key:" -ForegroundColor Yellow
-    Write-Host "  (Format: tp-xxxx, get from https://xiaomimimo.com)" -ForegroundColor Gray
-    $ApiKey = Read-Host "  API Key"
-    if (-not $ApiKey) {
-        Write-Err "API Key is required"
-        exit 1
+# ─── 3. 端口占用清理 ──────────────────────────────────────────
+
+Write-Step "[2/5] Checking port $Port..."
+$portCheck = netstat -ano 2>$null | Select-String ":${Port}\s.*LISTENING"
+if ($portCheck) {
+    $oldPid = ($portCheck -split '\s+')[-1]
+    if ($oldPid -match '^\d+$') {
+        $oldProc = Get-Process -Id ([int]$oldPid) -ErrorAction SilentlyContinue
+        if ($oldProc) {
+            Write-Warn "Port $Port is in use by: $($oldProc.ProcessName) (PID $oldPid)"
+            Write-Host "  Killing old process to free port..." -ForegroundColor Yellow
+            Stop-Process -Id ([int]$oldPid) -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            Write-Ok "Port $Port freed"
+        }
+    }
+} else {
+    Write-Ok "Port $Port is free"
+}
+
+# ─── 4. 交互式构建 config.json ────────────────────────────────
+
+Write-Step "[3/5] Building config.json..."
+
+# Locate an existing config.json to merge into (prefer install dir, else repo)
+$existingConfigPath = Join-Path $InstallDir "config.json"
+if (-not (Test-Path $existingConfigPath)) {
+    $existingConfigPath = Join-Path $PSScriptRoot "proxy\config.json"
+}
+
+$config = @{ port = $Port; defaultProfile = $null; profiles = @{} }
+if (Test-Path $existingConfigPath) {
+    try {
+        $config = Get-Content $existingConfigPath -Raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    } catch {
+        Write-Warn "Existing config.json could not be parsed; starting fresh."
+        $config = @{ port = $Port; defaultProfile = $null; profiles = @{} }
     }
 }
-Write-Ok "API Key configured"
+if (-not $config.profiles) { $config.profiles = @{} }
+$config.port = $Port
 
-# 获取 Base URL
-if (-not $BaseUrl) {
-    $defaultUrl = "https://token-plan-cn.xiaomimimo.com/v1"
-    Write-Host "  Enter API Base URL (press Enter for default):" -ForegroundColor Yellow
-    Write-Host "  Default: $defaultUrl" -ForegroundColor Gray
-    $inputUrl = Read-Host "  Base URL"
-    if ($inputUrl) {
-        $BaseUrl = $inputUrl
-    } else {
-        $BaseUrl = $defaultUrl
+function Read-Endpoint($role) {
+    Write-Host ""
+    Write-Host "  --- $role model ---" -ForegroundColor Magenta
+    $format = Read-Host "  Format [openai/anthropic] (default: openai)"
+    if (-not $format) { $format = 'openai' }
+    $format = $format.ToLower()
+    if ($format -ne 'openai' -and $format -ne 'anthropic') { $format = 'openai' }
+
+    $host_ = Read-Host "  API host (e.g. api.deepseek.com)"
+    while (-not $host_) { $host_ = Read-Host "  host (required)" }
+
+    $basePath = Read-Host "  Base path (e.g. /v1 ; press Enter for none)"
+    if ($null -eq $basePath) { $basePath = "" }
+
+    $model = Read-Host "  Model name (as the upstream vendor expects it)"
+    while (-not $model) { $model = Read-Host "  model (required)" }
+
+    $apiKey = Read-Host "  API key"
+    while (-not $apiKey) { $apiKey = Read-Host "  API key (required)" }
+
+    return @{ format = $format; host = $host_; basePath = $basePath; model = $model; apiKey = $apiKey }
+}
+
+$addMore = $true
+while ($addMore) {
+    Write-Host ""
+    Write-Host "  Existing profiles: $($config.profiles.Keys -join ', ')" -ForegroundColor Gray
+    $profileName = Read-Host "  New profile name (this is the model name your AI client uses)"
+    while (-not $profileName -or $config.profiles[$profileName]) {
+        if ($config.profiles[$profileName]) {
+            Write-Warn "Profile '$profileName' already exists."
+            $overwrite = Read-Host "  Overwrite? (y/N)"
+            if ($overwrite -ne 'y' -and $overwrite -ne 'Y') { $profileName = Read-Host "  New profile name"; continue }
+            break
+        }
+        $profileName = Read-Host "  Profile name (required)"
     }
+
+    $text = Read-Endpoint "Text (main)"
+
+    $separateVision = Read-Host "  Configure a SEPARATE vision model/vendor? (y/N)"
+    $vision = $null
+    if ($separateVision -eq 'y' -or $separateVision -eq 'Y') {
+        $vision = Read-Endpoint "Vision"
+    }
+
+    $profile = @{ text = $text }
+    if ($vision) { $profile.vision = $vision }
+    $config.profiles[$profileName] = $profile
+
+    if (-not $config.defaultProfile) {
+        $config.defaultProfile = $profileName
+        Write-Ok "Default profile set to '$profileName'"
+    }
+
+    $cont = Read-Host "  Add another profile? (y/N)"
+    $addMore = ($cont -eq 'y' -or $cont -eq 'Y')
 }
-Write-Ok "Base URL: $BaseUrl"
 
-# ─── 2. 复制代理文件 ──────────────────────────────────────────
-
-Write-Step "[4/7] Copying proxy files..."
-
-$proxyDir = Join-Path $OpenCodeDir "proxy"
-if (-not (Test-Path $proxyDir)) {
-    New-Item -ItemType Directory -Path $proxyDir -Force | Out-Null
+if (-not $config.defaultProfile -and $config.profiles.Count -gt 0) {
+    $config.defaultProfile = ($config.profiles.Keys | Select-Object -First 1)
 }
 
-$installerDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
+# Write config.json to install dir
+if (-not (Test-Path $InstallDir)) {
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+}
+$configPath = Join-Path $InstallDir "config.json"
+
+# Use Node.js for robust JSON serialization (handles nested objects reliably)
+$configJson = $config | ConvertTo-Json -Depth 10
+Set-Content -Path $configPath -Value $configJson -Encoding UTF8
+Write-Ok "config.json written to $configPath"
+
+# ─── 5. 复制代理文件 ──────────────────────────────────────────
+
+Write-Step "[4/5] Installing proxy files..."
+
+$installerDir = $PSScriptRoot
+$srcProxyDir = Join-Path $installerDir "proxy"
 $files = @("server.js", "mcp-launcher.js", "start.ps1")
-
 foreach ($f in $files) {
-    $src = Join-Path (Join-Path $installerDir "proxy") $f
-    $dst = Join-Path $proxyDir $f
+    $src = Join-Path $srcProxyDir $f
+    $dst = Join-Path $InstallDir $f
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination $dst -Force
-        Write-Ok "proxy/$f"
+        Write-Ok "$f"
     } else {
         Write-Err "Source not found: $src"
         exit 1
     }
 }
 
-# ─── 3. 修补 opencode.json ───────────────────────────────────
+# ─── 6. 验证启动 ──────────────────────────────────────────────
 
-Write-Step "[5/7] Patching opencode.json..."
-
-$configPath = Join-Path $OpenCodeDir "opencode.json"
-$config = Get-Content $configPath -Raw | ConvertFrom-Json
-
-# 确保 provider 节点存在
-if (-not $config.provider) {
-    $config | Add-Member -NotePropertyName "provider" -NotePropertyValue @{} -Force
-}
-
-# 添加 xiaomi-mimo-proxy provider (如果不存在)
-$providerKey = "xiaomi-mimo-proxy"
-if (-not $config.provider.$providerKey) {
-    $proxyProvider = @{
-        models = @{
-            "mimo-v2.5-pro-auto-vision" = @{
-                modalities = @{
-                    input  = @("text", "image")
-                    output = @("text")
-                }
-                name  = "MiMo V2.5 Pro (Auto Vision)"
-                limit = @{
-                    context = 1000000
-                    output  = 128000
-                }
-                reasoning = $true
-                variants = @{
-                    low    = @{}
-                    medium = @{}
-                    high   = @{}
-                    max    = @{}
-                }
-            }
-        }
-        name    = "Xiaomi MiMo Proxy"
-        npm     = "@ai-sdk/openai-compatible"
-        options = @{
-            apiKey     = $ApiKey
-            baseURL    = $BaseUrl
-            setCacheKey = $true
-        }
-    }
-    $config.provider | Add-Member -NotePropertyName $providerKey -NotePropertyValue $proxyProvider -Force
-    Write-Ok "Added provider: $providerKey"
-} else {
-    Write-Warn "Provider '$providerKey' already exists, skipping"
-    # 更新 baseURL 和 apiKey
-    $config.provider.$providerKey.options.baseURL = $BaseUrl
-    $config.provider.$providerKey.options.apiKey = $ApiKey
-}
-
-# 添加 MCP 配置 (如果不存在)
-if (-not $config.mcp) {
-    $config | Add-Member -NotePropertyName "mcp" -NotePropertyValue @{} -Force
-}
-
-$mcpKey = "mimo-proxy"
-if (-not $config.mcp.$mcpKey) {
-    $launcherPath = (Join-Path $proxyDir "mcp-launcher.js") -replace '\\', '\\'
-    $mcpConfig = @{
-        command = "node"
-        args    = @($launcherPath)
-    }
-    $config.mcp | Add-Member -NotePropertyName $mcpKey -NotePropertyValue $mcpConfig -Force
-    Write-Ok "Added MCP server: $mcpKey"
-} else {
-    Write-Warn "MCP server '$mcpKey' already exists, skipping"
-}
-
-# 设置默认 model (如果未设置)
-if (-not $config.model) {
-    $config | Add-Member -NotePropertyName "model" -NotePropertyValue "xiaomi-mimo-proxy/mimo-v2.5-pro-auto-vision" -Force
-    Write-Ok "Set default model: xiaomi-mimo-proxy/mimo-v2.5-pro-auto-vision"
-} else {
-    Write-Warn "Default model already set: $($config.model)"
-}
-
-# 添加 instructions (如果不存在)
-$prefsFile = Join-Path $OpenCodeDir "preferences.md"
-if (-not $config.instructions) {
-    $config | Add-Member -NotePropertyName "instructions" -NotePropertyValue @($prefsFile -replace '\\', '\\') -Force
-    Write-Ok "Added instructions reference"
-} else {
-    Write-Warn "Instructions already configured"
-}
-
-# 写回配置
-$config | ConvertTo-Json -Depth 20 | Set-Content $configPath -Encoding UTF8
-Write-Ok "opencode.json updated"
-
-# ─── 4. 修补 oh-my-openagent.json ────────────────────────────
-
-Write-Step "[6/7] Patching oh-my-openagent.json..."
-
-$omaPath = Join-Path $OpenCodeDir "oh-my-openagent.json"
-if (Test-Path $omaPath) {
-    $oma = Get-Content $omaPath -Raw | ConvertFrom-Json
-
-    if (-not $oma.agents) {
-        $oma | Add-Member -NotePropertyName "agents" -NotePropertyValue @{} -Force
-    }
-
-    # hephaestus → proxy model
-    if ($oma.agents.hephaestus) {
-        $oma.agents.hephaestus.model = "xiaomi-mimo-proxy/mimo-v2.5-pro-auto-vision"
-        Write-Ok "hephaestus → xiaomi-mimo-proxy/mimo-v2.5-pro-auto-vision"
-    } else {
-        Write-Warn "hephaestus agent not found, skipping"
-    }
-
-    # multimodal-looker → mimo-v2.5 (多模态)
-    if ($oma.agents.'multimodal-looker') {
-        $oma.agents.'multimodal-looker'.model = "xiaomi-token-plan-cn/mimo-v2.5"
-        Write-Ok "multimodal-looker → xiaomi-token-plan-cn/mimo-v2.5"
-    } else {
-        Write-Warn "multimodal-looker agent not found, skipping"
-    }
-
-    $oma | ConvertTo-Json -Depth 20 | Set-Content $omaPath -Encoding UTF8
-    Write-Ok "oh-my-openagent.json updated"
-} else {
-    Write-Warn "oh-my-openagent.json not found, skipping"
-    Write-Host "  If you use oh-my-openagent, manually add agent configs."
-}
-
-# ─── 5. 验证 ──────────────────────────────────────────────────
-
-Write-Step "[7/7] Verifying installation..."
-
-# 检查文件完整性
-$allFilesExist = $true
-foreach ($f in $files) {
-    $path = Join-Path $proxyDir $f
-    if (Test-Path $path) {
-        Write-Ok "proxy/$f exists"
-    } else {
-        Write-Err "proxy/$f MISSING"
-        $allFilesExist = $false
-    }
-}
-
-# 验证 JSON 格式
-try {
-    Get-Content $configPath -Raw | ConvertFrom-Json | Out-Null
-    Write-Ok "opencode.json is valid JSON"
-} catch {
-    Write-Err "opencode.json is INVALID JSON!"
-    $allFilesExist = $false
-}
-
-# 检查代理是否可启动
-Write-Host ""
-Write-Host "  Testing proxy startup..." -ForegroundColor Gray
-$testProc = Start-Process -WindowStyle Hidden -FilePath "node" -ArgumentList "`"$(Join-Path $proxyDir 'server.js')`"" -PassThru
+Write-Step "[5/5] Verifying proxy startup..."
+$testProc = Start-Process -WindowStyle Hidden -FilePath "node" -ArgumentList "`"$(Join-Path $InstallDir 'server.js')`"" -PassThru
 Start-Sleep -Seconds 2
 
 try {
     $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -ErrorAction Stop
-    Write-Ok "Proxy responds: $($health.status)"
+    Write-Ok "Proxy responds: status=$($health.status), profiles=$($health.profiles.Count)"
 } catch {
-    Write-Warn "Proxy not responding (may need API key to be set)"
+    Write-Warn "Proxy not responding on port $Port. Check the API keys in config.json."
 } finally {
     Stop-Process -Id $testProc.Id -Force -ErrorAction SilentlyContinue
 }
@@ -301,18 +206,26 @@ try {
 # ─── 完成 ─────────────────────────────────────────────────────
 
 Write-Host ""
-Write-Host "═══════════════════════════════════════════════════════" -ForegroundColor Green
-Write-Host "  Installation complete!" -ForegroundColor Green
-Write-Host "═══════════════════════════════════════════════════════" -ForegroundColor Green
+Write-Host "=======================================================" -ForegroundColor Green
+Write-Host "  VisionRouter setup complete!" -ForegroundColor Green
+Write-Host "=======================================================" -ForegroundColor Green
 Write-Host ""
-Write-Host "  Next steps:"
-Write-Host "    1. Verify your API key in opencode.json"
-Write-Host "       (search for 'xiaomi-mimo-proxy')"
-Write-Host "    2. Restart OpenCode"
-Write-Host "    3. Select model: MiMo V2.5 Pro (Auto Vision)"
-Write-Host "    4. Send a message with an image!"
+Write-Host "  Installed to: $InstallDir" -ForegroundColor Gray
+Write-Host "  Config:       $configPath" -ForegroundColor Gray
+Write-Host "  Profiles:     $($config.profiles.Keys -join ', ')" -ForegroundColor Gray
+Write-Host "  Default:      $($config.defaultProfile)" -ForegroundColor Gray
 Write-Host ""
-Write-Host "  Manual proxy control:"
-Write-Host "    cd $proxyDir"
-Write-Host "    .\start.ps1 [start|stop|status]"
+Write-Host "  Use it in your AI client:" -ForegroundColor Cyan
+Write-Host "    Base URL: http://127.0.0.1:$Port" -ForegroundColor White
+Write-Host "    Model:    <profile-name>   (e.g. $($config.defaultProfile))" -ForegroundColor White
+Write-Host "    API Key:  any non-empty value (the real keys are in config.json)" -ForegroundColor White
+Write-Host ""
+Write-Host "  Endpoints:" -ForegroundColor Cyan
+Write-Host "    OpenAI:     POST http://127.0.0.1:$Port/v1/chat/completions" -ForegroundColor Gray
+Write-Host "    Anthropic:  POST http://127.0.0.1:$Port/v1/messages" -ForegroundColor Gray
+Write-Host ""
+Write-Host "  Start manually:  node `"$InstallDir\server.js`"" -ForegroundColor Gray
+Write-Host "  Or via MCP:      register `"$InstallDir\mcp-launcher.js`" as an MCP server" -ForegroundColor Gray
+Write-Host ""
+Write-Host "  See README.md for client-specific wiring examples." -ForegroundColor Gray
 Write-Host ""

@@ -1,0 +1,32 @@
+{
+  "name": "vision-router",
+  "version": "1.0.0",
+  "description": "Give any text-only model vision: a local proxy that describes images via a (possibly different) vision model, then forwards the text-only request to your main model.",
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "proxy/server.js",
+  "bin": {
+    "vision-router": "proxy/server.js"
+  },
+  "scripts": {
+    "start": "node proxy/server.js",
+    "mcp": "node proxy/mcp-launcher.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "proxy/",
+    "setup.ps1",
+    "README.md"
+  ],
+  "keywords": [
+    "vision",
+    "proxy",
+    "multimodal",
+    "openai",
+    "anthropic",
+    "llm",
+    "mcp"
+  ]
+}

@@ -1,217 +1,177 @@
-# MiMo Vision Router
+# VisionRouter
 
-Turn MiMo V2.5 Pro text-only model into multimodal with automatic image processing.
+Give **any text-only model** the ability to see. A local proxy detects images in requests, asks a (possibly different) vision model to describe them as text, replaces the images with those descriptions, then forwards the now text-only request to your main text model — in the original API format.
 
 [中文](README.md)
 
 ## Background
 
-Xiaomi MiMo has two model versions:
-- **MiMo V2.5**: Multimodal (images + text)
-- **MiMo V2.5 Pro**: Text-only, no image support
+Many powerful models are **text-only** (no image input). When you want to send a screenshot, design, or error image to them inside a coding assistant or chat client, you're stuck.
 
-**Problem**: Cannot send images when using the Pro model.
+**Solution**: a local proxy sits between the client and the upstream model. It first sends the image to a real vision-capable model to get a text description, replaces the image with that text, then forwards the request to the text model in the original format. The vision and text models can come from **completely different vendors**.
 
-**Solution**: A local proxy automatically converts images to text descriptions, enabling the Pro model to "see" images.
+```
+Your AI client → localhost:3456 (proxy)
+  ├─ Image detected?
+  │    └─ yes → call the vision model for a text description → replace the image with text
+  └─ Forward to the text model (in the original format)
+  → Return the result
+```
 
 ## Architecture
 
+Two **fully independent, same-format passthrough** paths (the proxy does no OpenAI ↔ Anthropic cross-format conversion):
+
+| Path | Entry endpoint | Client example | Upstream format |
+|------|----------------|----------------|-----------------|
+| OpenAI path | `POST /v1/chat/completions` | OpenCode / any OpenAI-compatible client | OpenAI |
+| Anthropic path | `POST /v1/messages` | Claude Code | Anthropic |
+
+> The vision call is made **internally** by the proxy using the `vision.format` declared in the profile, independent of the client's entry format.
+
+## Configuration: multiple profiles
+
+All vendor/model information lives in `config.json` (**contains secrets, ignored by .gitignore**). One config can define multiple **profiles**, and the client selects a (text + vision) pair via **model name = profile name**.
+
+```jsonc
+{
+  "port": 3456,
+  "defaultProfile": "deepseek",
+  "profiles": {
+    "deepseek": {
+      "text": {
+        "format": "openai",
+        "host": "api.deepseek.com",
+        "basePath": "/v1",
+        "apiKey": "sk-xxx",
+        "model": "deepseek-chat"
+      },
+      "vision": {                 // optional; if omitted, this profile won't process images and passes requests through
+        "format": "openai",
+        "host": "dashscope.aliyuncs.com",
+        "basePath": "/compatible-mode/v1",
+        "apiKey": "sk-yyy",
+        "model": "qwen-vl-max"
+      }
+    }
+  }
+}
 ```
-Claude Code → localhost:3456 (proxy)
-  → Detect images → mimo-v2.5 (Anthropic) describes images
-  → Replace with text → mimo-v2.5-pro (Anthropic)
-  → Return result
 
-OpenCode → localhost:3456 (proxy)
-  → Detect images → mimo-v2.5 (OpenAI) describes images
-  → Replace with text → mimo-v2.5-pro (OpenAI)
-  → Return result
-```
-
-Two completely independent paths:
-- **Anthropic path**: Claude Code → proxy → Xiaomi Anthropic endpoint (`/anthropic/v1/messages`)
-- **OpenAI path**: OpenCode → proxy → Xiaomi OpenAI endpoint (`/v1/chat/completions`)
-
-## Supported AI Assistants
-
-| AI Assistant | API Format | Install Command | Auto-Start |
-|--------------|------------|-----------------|------------|
-| OpenCode | OpenAI | `.\setup.ps1` | MCP |
-| Claude Code | Anthropic | `.\setup-claude.ps1` | MCP |
+- **`text`**: your main (text-only) model. Client requests are ultimately forwarded here.
+- **`vision`**: optional. The vision model used to describe images; may be a different vendor / format than `text`.
+- **profile name**: the `model` field the client sends. Falls back to `defaultProfile` if not found.
+- **Reasoning effort**: append `-low` / `-medium` / `-high` to the model name (e.g. `deepseek-high`); the proxy strips the suffix and passes `reasoning_effort` through.
 
 ## Installation
 
 ### Prerequisites
-
 - Node.js v18+
-- Xiaomi MiMo API Key (get from [xiaomimimo.com](https://xiaomimimo.com))
 
-### OpenCode
+### Interactive setup (Windows PowerShell)
 
 ```powershell
-git clone https://github.com/JoJohanse/mimo-vision-router.git
-cd mimo-vision-router
+git clone https://github.com/JoJohanse/VisionRouter.git
+cd VisionRouter
 .\setup.ps1
-# Script will prompt for API Key and Base URL
-# Restart OpenCode, select "MiMo V2.5 Pro (Auto Vision)" model
 ```
 
-### Claude Code
+The script walks you through creating profiles (enter host/basePath/key/model/format for text and vision), writes `~/.config/vision-router/config.json`, and copies the proxy files. It runs a startup self-check at the end.
 
+### Manual configuration (any platform)
+
+1. Copy the template: `cp proxy/config.example.json proxy/config.json`
+2. Edit `proxy/config.json` with your vendor info
+3. Start: `node proxy/server.js` (or `npm start`)
+
+## Using it in your AI client
+
+After setup the proxy exposes:
+
+| Endpoint | Purpose |
+|----------|---------|
+| `http://127.0.0.1:3456/v1/chat/completions` | OpenAI-compatible clients |
+| `http://127.0.0.1:3456/v1/messages` | Anthropic-compatible clients |
+| `http://127.0.0.1:3456/health` | status + profile list |
+
+**General rule**: point the client's Base URL at the proxy, set `model` to the profile name, and set the `api key` to any non-empty value (the real keys live in config.json).
+
+### OpenAI-compatible clients (OpenCode, etc.)
+```
+Base URL: http://127.0.0.1:3456/v1
+Model:    <profile-name>      # e.g. deepseek
+API Key:  anything
+```
+
+### Claude Code (Anthropic format)
 ```powershell
-git clone https://github.com/JoJohanse/mimo-vision-router.git
-cd mimo-vision-router
-.\setup-claude.ps1
-# Script will prompt for API Key
-# Restart Claude Code, just start using it (default sonnet → mimo-v2.5-pro)
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:3456"
+$env:ANTHROPIC_AUTH_TOKEN = "anything"
+claude
 ```
+Then map aliases to profile names in `~/.claude/settings.json` `env` (e.g. map `sonnet` to your profile).
 
-After installation, the proxy **auto-starts** via MCP - no manual startup needed.
+## How to start
 
-### Installation Notes
+| Method | Command |
+|--------|---------|
+| MCP (recommended) | register `proxy/mcp-launcher.js` as an MCP server in any MCP client; the proxy starts/stops with the client |
+| Manual | `proxy/start.ps1` (start / stop / status), or `node proxy/server.js` / `npm start` |
 
-> **Please read the following carefully before running the installation script.**
+### Register as an MCP server (example)
 
-#### Port Cleanup
-
-The setup script automatically checks if port `3456` is in use. If an old proxy process is running, the script will **automatically kill** it to free the port.
-
-#### Claude Code Configuration Overwrite
-
-When running `setup-claude.ps1`, the script will **overwrite** environment variables in `~/.claude/settings.json`:
-
-| Setting | Value | Description |
-|---------|-------|-------------|
-| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:3456` | Local proxy address |
-| `ANTHROPIC_AUTH_TOKEN` | User API Key | Authentication |
-| `ANTHROPIC_SMALL_FAST_MODEL` | `mimo-v2.5` | Background tasks model |
-| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `mimo-v2.5` | haiku alias mapping |
-| `ANTHROPIC_DEFAULT_SONNET_MODEL` | `mimo-v2.5-pro` | sonnet alias mapping (displays as MiMo V2.5 Pro (Auto Vision)) |
-| `ANTHROPIC_DEFAULT_OPUS_MODEL` | `mimo-v2.5-pro` | opus alias mapping (displays as MiMo V2.5 Pro (Auto Vision)) |
-| `model` | `sonnet` | Default model |
-
-The script displays a comparison of current vs. new settings and requires you to type `y` to confirm.
-
-#### Backup Recommendation
-
-To preserve your existing configuration, back it up first:
-
-```powershell
-Copy-Item "$env:USERPROFILE\.claude\settings.json" "$env:USERPROFILE\.claude\settings.json.bak"
-```
-
-## Features
-
-- **MCP Auto-Start**: Proxy starts/stops automatically with AI assistants
-- **Automatic Image Processing**: Detect images → generate descriptions → replace with text
-- **Dual Format Support**: Both OpenAI and Anthropic API formats
-- **Model Variants**: Support low/medium/high reasoning depth
-- **One-Click Install**: Interactive API credential configuration
-
-## Configuration
-
-### Proxy Configuration
-
-Edit `proxy/server.js`:
-
-```javascript
-const PORT = 3456;                                    // Proxy port
-const UPSTREAM_HOST = 'token-plan-cn.xiaomimimo.com'; // Xiaomi API
-const VISION_MODEL = 'mimo-v2.5';                     // Multimodal model (for image description)
-```
-
-### Claude Code Model Mapping
-
-Claude Code uses built-in aliases (sonnet/haiku/opus) mapped to MiMo models:
-
-```json
+```jsonc
+// mcpServers in ~/.claude.json, or your client's MCP config
 {
-  "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3456",
-    "ANTHROPIC_AUTH_TOKEN": "tp-xxxx",
-    "ANTHROPIC_SMALL_FAST_MODEL": "mimo-v2.5",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "mimo-v2.5",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "mimo-v2.5-pro",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "mimo-v2.5-pro"
-  },
-  "model": "sonnet"
+  "mcpServers": {
+    "vision-router": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/proxy/mcp-launcher.js"]
+    }
+  }
 }
 ```
-
-| Alias | Mapped Model | Description |
-|-------|--------------|-------------|
-| `haiku` | `mimo-v2.5` | Fast/light tasks |
-| `sonnet` | `mimo-v2.5-pro` | Default main model |
-| `opus` | `mimo-v2.5-pro` | Complex reasoning tasks |
-
-### Model Variants
-
-Control reasoning depth via model name suffix:
-
-| Model | Description |
-|-------|-------------|
-| `mimo-v2.5-pro` | Default (no variant) |
-| `mimo-v2.5-pro-low` | Low reasoning depth |
-| `mimo-v2.5-pro-medium` | Medium reasoning depth |
-| `mimo-v2.5-pro-high` | High reasoning depth |
 
 ## Troubleshooting
 
 ```powershell
-# Check proxy status
+# Proxy status + profile list
 curl http://127.0.0.1:3456/health
 
-# Check MCP servers
-claude mcp list
-
-# Check port usage
+# Port in use
 netstat -ano | findstr :3456
 
-# Manually start proxy
+# Start manually to see logs
 node proxy/server.js
 ```
 
 **Images not processed?**
-- Claude Code: Confirm `ANTHROPIC_BASE_URL` points to `http://127.0.0.1:3456`
-- OpenCode: Confirm "MiMo V2.5 Pro (Auto Vision)" is selected
+- Make sure the profile has a `vision` block (profiles without one pass requests through without describing images).
+- Check the `[vision/...]` lines in the proxy log for upstream errors.
 
-**Model not available?**
-- Confirm `ANTHROPIC_DEFAULT_SONNET_MODEL` is set to `mimo-v2.5-pro`
-- Do NOT use `/model` to select custom model names - use standard aliases (sonnet/haiku/opus)
+**Model/profile not recognized?**
+- The client `model` name must be a profile name; `GET /health` lists all available profiles.
+- Unknown names fall back to `defaultProfile`.
 
-**Cannot connect to API?**
-- Check MCP configuration format (OpenCode requires `command` + `args` separate):
-  ```json
-  "mcp": {
-    "mimo-proxy": {
-      "command": "node",
-      "args": ["C:\\path\\to\\mcp-launcher.js"]
-    }
-  }
-  ```
-  ❌ Wrong format: `"command": ["node", "..."]` or includes `"type": "local"`
-- Reinstall: `.\setup.ps1` will automatically write correct format
+**Format mismatch?**
+- The proxy is same-format passthrough: an OpenAI entry expects an OpenAI upstream, an Anthropic entry expects an Anthropic upstream. `text.format` must match the client's entry format.
 
-## Project Structure
+## Project structure
 
 ```
-mimo-vision-router/
-├── setup.ps1              # OpenCode installation script
-├── setup-claude.ps1       # Claude Code installation script
-├── README.md              # Chinese documentation
-├── README.en.md           # English documentation
-├── CLAUDE.md              # Claude Code project description
+VisionRouter/
+├── setup.ps1                  # interactive config generator (writes config.json + installs)
+├── package.json
+├── README.md / README.en.md
+├── CLAUDE.md
 └── proxy/
-    ├── server.js          # Proxy server (OpenAI/Anthropic support)
-    ├── mcp-launcher.js    # MCP lifecycle management
-    └── start.ps1          # Manual management script
+    ├── server.js              # proxy server (OpenAI / Anthropic dual path)
+    ├── mcp-launcher.js        # generic MCP lifecycle manager
+    ├── start.ps1              # manual start/stop/status
+    ├── config.example.json    # config template (copy to config.json to edit)
+    └── config.json            # actual config (secrets, ignored by .gitignore)
 ```
-
-## Links
-
-- **Xiaomi MiMo**: https://xiaomimimo.com
-- **OpenCode**: https://opencode.ai
-- **Claude Code**: https://docs.anthropic.com/claude-code
 
 ## License
 

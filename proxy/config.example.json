@@ -1,0 +1,40 @@
+{
+  "port": 3456,
+  "defaultProfile": "my-model",
+  "profiles": {
+    "my-model": {
+      "comment": "Replace this profile with your own. The profile name (key) is the model name your AI client should use.",
+      "text": {
+        "format": "openai",
+        "host": "api.deepseek.com",
+        "basePath": "/v1",
+        "apiKey": "sk-your-text-model-key",
+        "model": "deepseek-chat"
+      },
+      "vision": {
+        "format": "openai",
+        "host": "dashscope.aliyuncs.com",
+        "basePath": "/compatible-mode/v1",
+        "apiKey": "sk-your-vision-model-key",
+        "model": "qwen-vl-max"
+      }
+    },
+    "same-vendor-example": {
+      "comment": "When vision and text come from the same vendor, you may also reference it. Here text and vision share nothing but both are OpenAI-format.",
+      "text": {
+        "format": "anthropic",
+        "host": "api.anthropic.com",
+        "basePath": "",
+        "apiKey": "sk-ant-your-key",
+        "model": "claude-3-5-sonnet-20241022"
+      },
+      "vision": {
+        "format": "anthropic",
+        "host": "api.anthropic.com",
+        "basePath": "",
+        "apiKey": "sk-ant-your-key",
+        "model": "claude-3-5-sonnet-20241022"
+      }
+    }
+  }
+}

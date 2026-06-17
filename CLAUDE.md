@@ -1,77 +1,58 @@
-# MiMo Vision Router
+# VisionRouter
 
-MiMo V2.5 Pro Auto-Vision proxy for AI coding assistants.
+A local vision proxy: gives any text-only model the ability to "see" images by
+describing them via a (possibly different) vision model, then forwarding the
+text-only request to the main model — in the original API format.
 
-## Quick Start
+## What this repo is
 
-### Claude Code (One-Click)
+- A zero-dependency Node.js HTTP proxy (`proxy/server.js`).
+- An MCP launcher that manages the proxy lifecycle (`proxy/mcp-launcher.js`).
+- An interactive PowerShell setup that generates `config.json` (`setup.ps1`).
+- A manual start/stop/status helper (`proxy/start.ps1`).
 
-```powershell
-.\setup-claude.ps1
-```
+## How it works
 
-This will:
-- Install proxy to `~/.config/mimo-vision-router/`
-- Create `start-claude.ps1` launcher
-- Create `claude.cmd` quick command
-
-Then use:
-```powershell
-# Option 1: Launcher (auto-starts proxy)
-.\start-claude.ps1
-
-# Option 2: Quick command
-claude.cmd
-
-# Option 3: Manual
-$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:3456"
-$env:ANTHROPIC_API_KEY = "your-api-key"
-claude
-```
-
-### OpenCode (One-Click)
-
-```powershell
-.\setup.ps1
-```
-
-## How It Works
+Two fully independent, same-format passthrough paths (no OpenAI ↔ Anthropic
+cross-format conversion):
 
 ```
-AI Assistant → localhost:3456 (proxy)
-  → Detects images in request
-  → Calls mimo-v2.5 (multimodal) to describe images
-  → Replaces images with text descriptions
-  → Forwards to mimo-v2.5-pro (text-only)
-  → Returns response
+OpenAI client     → POST /v1/chat/completions  → OpenAI upstream (profile.text)
+Anthropic client  → POST /v1/messages          → Anthropic upstream (profile.text)
 ```
 
-## API Compatibility
+For either path, when a request contains images:
+1. The proxy calls `profile.vision` to get a text description of the images.
+2. It replaces the images with the description.
+3. It forwards the now text-only request to `profile.text`.
 
-| Client | Endpoint | Format |
-|--------|----------|--------|
-| OpenCode | `POST /v1/chat/completions` | OpenAI |
-| Claude Code | `POST /v1/messages` | Anthropic |
+The vision call is internal and uses `profile.vision.format`, independent of the
+client's entry format.
 
-## Configuration
+## Configuration model
 
-Edit `proxy/server.js` constants:
+All vendor/model info lives in `config.json` (next to `server.js`, or via
+`--config`). See `proxy/config.example.json`. One config holds multiple
+"profiles"; the client picks one via `model = <profile-name>`. Each profile has
+a required `text` block and an optional `vision` block, each declaring
+`format` / `host` / `basePath` / `apiKey` / `model`.
 
-| Constant | Default | Description |
-|----------|---------|-------------|
-| `PORT` | `3456` | Proxy listen port |
-| `UPSTREAM_HOST` | `token-plan-cn.xiaomimimo.com` | Xiaomi API endpoint |
-| `VISION_MODEL` | `mimo-v2.5` | Multimodal model for image description |
+## Working in this codebase
 
-## Troubleshooting
+- **No build step, no runtime deps** — pure Node.js stdlib. Test with `node`.
+- The proxy validates config on startup and exits with a clear message if invalid.
+- `GET /health` returns the profile list — useful for verifying config loads.
+- Keep the OpenAI and Anthropic paths independent (mirrored structure). Do not
+  introduce shared cross-format conversion.
+- Secrets go only in `config.json`, which is gitignored. Never hardcode keys.
 
-```powershell
-# Check proxy status
-curl http://127.0.0.1:3456/health
+## Running
 
-# Check if port is in use
-netstat -ano | findstr :3456
-
-# Start proxy manually
-node proxy/server.js
+```bash
+node proxy/server.js                  # start the proxy
+node proxy/server.js --config X.json  # start with a specific config
+node proxy/mcp-launcher.js            # run as an MCP server
 ```
+
+`config.json` is required; if missing the proxy prints how to create one from
+`config.example.json`.
